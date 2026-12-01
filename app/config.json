@@ -1,0 +1,21 @@
+{
+  "database": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "name": "",
+    "user": ""
+  },
+  "seller": {
+    "name": "",
+    "address": "",
+    "kvk": "",
+    "vat_id": "",
+    "iban": "",
+    "payment_terms": "Gelieve binnen 30 dagen te betalen."
+  },
+  "background": {
+    "reminder_interval_seconds": 1800,
+    "database_retry_seconds": 60
+  },
+  "data_directory": ""
+}
