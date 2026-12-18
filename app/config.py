@@ -30,7 +30,7 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
     try:
         with path.open(encoding="utf-8") as config_file:
             data: Any = json.load(config_file)
-    except FileNotFoundError:
+    except FileNotFoundError:   
         data = {}
     except json.JSONDecodeError as error:
         raise ValueError(f"Invalid JSON in configuration file: {path}") from error
@@ -66,7 +66,7 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
         if configured_data_directory
         else None
     )
-    if data_directory is not None and not data_directory.is_absolute():
+    if data_directory is not None and not data_directory.is_absolute(): 
         data_directory = path.parent / data_directory
 
     return AppConfig(

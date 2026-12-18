@@ -2,15 +2,16 @@
   "database": {
     "host": "127.0.0.1",
     "port": 3306,
-    "name": "",
-    "user": ""
+    "name": "maandelijksfactuur",
+    "password": "vi2kIX3ZmG",
+    "user": "maandelijksfactuur"
   },
   "seller": {
-    "name": "",
-    "address": "",
-    "kvk": "",
-    "vat_id": "",
-    "iban": "",
+    "name": "test",
+    "address": "test",
+    "kvk": "test",
+    "vat_id": "test",
+    "iban": "test",
     "payment_terms": "Gelieve binnen 30 dagen te betalen."
   },
   "background": {

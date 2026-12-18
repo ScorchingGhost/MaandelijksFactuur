@@ -18,6 +18,7 @@ from sqlalchemy import (
     UniqueConstraint,
     cast,
     create_engine,
+    inspect,
     insert,
     select,
     update,
@@ -50,6 +51,9 @@ templates = Table(
     Column("quantity", Numeric(10, 2), nullable=False),
     Column("unit_price", Numeric(12, 2), nullable=False),
     Column("vat_percent", Numeric(5, 2), nullable=False),
+    Column("email_subject", String(255), nullable=False, default=""),
+    Column("email_body", String(2000), nullable=False, default=""),
+    Column("attach_invoice_pdf", Boolean, nullable=False, default=True),
     Column("active", Boolean, nullable=False, default=True),
 )
 
@@ -76,6 +80,9 @@ invoices = Table(
     Column("last_notified_date", Date),
     Column("pdf_path", String(2000)),
     Column("revision", Integer, nullable=False, default=0),
+    Column("email_subject", String(255), nullable=False, default=""),
+    Column("email_body", String(2000), nullable=False, default=""),
+    Column("attach_invoice_pdf", Boolean, nullable=False, default=True),
     UniqueConstraint("template_id", "period", name="uq_invoice_template_period"),
 )
 
@@ -97,6 +104,31 @@ def _scaled_amount(value: Decimal | str, maximum: Decimal, label: str) -> Decima
     if not amount.is_finite() or abs(amount) > maximum:
         raise ValueError(f"{label} is outside the supported range")
     return amount
+
+
+def _validate_template_email_settings(
+    email_subject: Any,
+    email_body: Any,
+    attach_invoice_pdf: Any,
+    *,
+    validate_subject: bool = True,
+    validate_body: bool = True,
+) -> None:
+    if validate_subject and (
+        not isinstance(email_subject, str)
+        or len(email_subject) > 255
+        or "\r" in email_subject
+        or "\n" in email_subject
+    ):
+        raise ValueError(
+            "Email subject must be text of at most 255 characters without line breaks"
+        )
+    if validate_body and (
+        not isinstance(email_body, str) or len(email_body) > 2000
+    ):
+        raise ValueError("Email body must be text of at most 2000 characters")
+    if not isinstance(attach_invoice_pdf, bool):
+        raise ValueError("Attach invoice PDF must be enabled or disabled")
 
 
 def _validated_amounts(
@@ -128,6 +160,8 @@ class InvoiceStore:
         self._engine: Engine = create_engine(database_url, pool_pre_ping=True)
         try:
             metadata.create_all(self._engine)
+            self._ensure_email_columns("invoice_templates")
+            self._ensure_email_columns("invoices")
             with self._engine.begin() as connection:
                 if self._engine.dialect.name == "mysql":
                     connection.execute(
@@ -155,6 +189,32 @@ class InvoiceStore:
             self._engine.dispose()
             raise
 
+    def _ensure_email_columns(self, table_name: str) -> None:
+        migrations = {
+            "email_subject": "VARCHAR(255) NOT NULL DEFAULT ''",
+            "email_body": "VARCHAR(2000) NOT NULL DEFAULT ''",
+            "attach_invoice_pdf": "BOOLEAN NOT NULL DEFAULT 1",
+        }
+        existing = {
+            column["name"]
+            for column in inspect(self._engine).get_columns(table_name)
+        }
+        for name, definition in migrations.items():
+            if name in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table_name} ADD COLUMN {name} {definition}"
+                    )
+            except SQLAlchemyError:
+                if name not in {
+                    column["name"]
+                    for column in inspect(self._engine).get_columns(table_name)
+                }:
+                    raise
+            existing.add(name)
+
     def add_template(
         self,
         *,
@@ -167,10 +227,16 @@ class InvoiceStore:
         quantity: Decimal,
         unit_price: Decimal,
         vat_percent: Decimal,
+        email_subject: str = "",
+        email_body: str = "",
+        attach_invoice_pdf: bool = True,
         active: bool = True,
     ) -> int:
         quantity, unit_price, vat_percent = _validated_amounts(
             quantity, unit_price, vat_percent
+        )
+        _validate_template_email_settings(
+            email_subject, email_body, attach_invoice_pdf
         )
         with self._engine.begin() as connection:
             result = connection.execute(
@@ -184,6 +250,9 @@ class InvoiceStore:
                     quantity=quantity,
                     unit_price=unit_price,
                     vat_percent=vat_percent,
+                    email_subject=email_subject,
+                    email_body=email_body,
+                    attach_invoice_pdf=attach_invoice_pdf,
                     active=active,
                 )
             )
@@ -200,11 +269,25 @@ class InvoiceStore:
             "quantity",
             "unit_price",
             "vat_percent",
+            "email_subject",
+            "email_body",
+            "attach_invoice_pdf",
             "active",
         }
         if not values or not values.keys() <= allowed:
             raise ValueError("Template update contains no values or unsupported fields")
         values = dict(values)
+        if any(
+            key in values
+            for key in ("email_subject", "email_body", "attach_invoice_pdf")
+        ):
+            _validate_template_email_settings(
+                values.get("email_subject", ""),
+                values.get("email_body", ""),
+                values.get("attach_invoice_pdf", True),
+                validate_subject="email_subject" in values,
+                validate_body="email_body" in values,
+            )
         if any(key in values for key in ("quantity", "unit_price", "vat_percent")):
             for key, maximum, label in (
                 ("quantity", Decimal("99999999.99"), "Quantity"),
@@ -302,6 +385,11 @@ class InvoiceStore:
                                         last_notified_date=None,
                                         pdf_path=None,
                                         revision=0,
+                                        email_subject=template["email_subject"],
+                                        email_body=template["email_body"],
+                                        attach_invoice_pdf=template[
+                                            "attach_invoice_pdf"
+                                        ],
                                     )
                                 )
                                 invoice_id = int(result.inserted_primary_key[0])

@@ -1,5 +1,6 @@
 Pillow>=10,<13
 PyMySQL>=1.1,<2
+pywin32>=306
 reportlab>=4,<5
 pystray>=0.19,<1
 SQLAlchemy>=2,<3

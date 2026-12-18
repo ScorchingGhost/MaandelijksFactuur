@@ -1,12 +1,14 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from types import ModuleType
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import main
 from config import load_config
@@ -67,6 +69,98 @@ class AppConfigTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "positive integer"):
                 load_config(config_path)
+
+
+class InvoiceEmailTests(unittest.TestCase):
+    def mock_outlook_modules(self) -> tuple[dict[str, ModuleType], Any, Any]:
+        mail_item = Mock()
+        outlook = Mock()
+        outlook.CreateItem.return_value = mail_item
+        client_module = ModuleType("win32com.client")
+        client_module.Dispatch = Mock(return_value=outlook)
+        win32com_module = ModuleType("win32com")
+        win32com_module.__path__ = []
+        win32com_module.client = client_module
+        pythoncom_module = ModuleType("pythoncom")
+        pythoncom_module.CoInitialize = Mock()
+        pythoncom_module.CoUninitialize = Mock()
+
+        class ComError(Exception):
+            pass
+
+        pywintypes_module = ModuleType("pywintypes")
+        pywintypes_module.com_error = ComError
+        return (
+            {
+                "win32com": win32com_module,
+                "win32com.client": client_module,
+                "pythoncom": pythoncom_module,
+                "pywintypes": pywintypes_module,
+            },
+            outlook,
+            mail_item,
+        )
+
+    def test_draft_uses_configured_subject_body_and_attaches_invoice_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pdf_path = Path(directory) / "invoice-123.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 test")
+            invoice = {
+                "email": "billing@example.com",
+                "invoice_number": "123",
+                "customer": "Acme",
+                "period": "2026-01",
+                "email_subject": "Invoice {invoice_number} for {period}",
+                "email_body": "Hello {customer}, number {invoice_number}.",
+                "attach_invoice_pdf": True,
+                "pdf_path": str(pdf_path),
+            }
+            modules, outlook, mail_item = self.mock_outlook_modules()
+            with patch.dict(sys.modules, modules):
+                main._open_classic_outlook_draft(invoice)
+
+            outlook.CreateItem.assert_called_once_with(0)
+            self.assertEqual(mail_item.To, "billing@example.com")
+            self.assertEqual(mail_item.Subject, "Invoice 123 for 2026-01")
+            self.assertEqual(mail_item.Body, "Hello Acme, number 123.")
+            mail_item.Attachments.Add.assert_called_once_with(str(pdf_path))
+            mail_item.Display.assert_called_once_with()
+
+    def test_draft_can_be_configured_without_invoice_pdf_attachment(self) -> None:
+        with tempfile.TemporaryDirectory():
+            invoice = {
+                "email": "billing@example.com",
+                "invoice_number": "123",
+                "customer": "Acme",
+                "period": "2026-01",
+                "email_subject": "Invoice {invoice_number}",
+                "email_body": "Custom message",
+                "attach_invoice_pdf": False,
+                "pdf_path": None,
+            }
+            modules, _, mail_item = self.mock_outlook_modules()
+            with patch.dict(sys.modules, modules):
+                main._open_classic_outlook_draft(invoice)
+
+            mail_item.Attachments.Add.assert_not_called()
+            mail_item.Display.assert_called_once_with()
+
+    def test_missing_outlook_dependency_shows_interpreter_install_command(self) -> None:
+        invoice = {
+            "email": "billing@example.com",
+            "invoice_number": "123",
+            "customer": "Acme",
+            "period": "2026-01",
+            "attach_invoice_pdf": False,
+        }
+        with patch.dict(sys.modules, {"pythoncom": None}):
+            with self.assertRaisesRegex(RuntimeError, "pythoncom") as error:
+                main._open_classic_outlook_draft(invoice)
+
+        self.assertIn(
+            f'"{sys.executable}" -m pip install -r',
+            str(error.exception),
+        )
 
 
 class InvoiceStoreTests(unittest.TestCase):
@@ -167,6 +261,21 @@ class InvoiceStoreTests(unittest.TestCase):
         self.assertEqual(invoices[0]["unit_price"], Decimal("100.00"))
         self.assertEqual(invoices[-1]["unit_price"], Decimal("125.00"))
         self.assertEqual(invoices[-1]["invoice_number"], "3")
+
+    def test_invoice_keeps_email_settings_from_its_monthly_template(self) -> None:
+        self.add_template(
+            start_date=date(2026, 1, 1),
+            monthly_day=1,
+            email_subject="Invoice {invoice_number}",
+            email_body="For {period}",
+            attach_invoice_pdf=False,
+        )
+        self.store.create_due_invoices(date(2026, 1, 1))
+
+        invoice = self.store.all_invoices()[0]
+        self.assertEqual(invoice["email_subject"], "Invoice {invoice_number}")
+        self.assertEqual(invoice["email_body"], "For {period}")
+        self.assertFalse(invoice["attach_invoice_pdf"])
 
     def test_invoice_amounts_are_rounded_to_stored_precision_before_totals(self) -> None:
         self.add_template(

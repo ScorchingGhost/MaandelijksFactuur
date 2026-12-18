@@ -10,15 +10,10 @@ lets you prepare an email for manual sending. It never sends email by itself.
 - Python 3.10+
 - A MySQL server reachable from this PC
 
-Install MySQL separately, then create the database and an app user. For example,
-run the following as a MySQL administrator, replacing the example password with
-a strong password:
-
-```sql
-CREATE DATABASE maandelijksfactuur CHARACTER SET utf8mb4;
-CREATE USER 'maandelijksfactuur'@'127.0.0.1' IDENTIFIED BY 'replace-this-password';
-GRANT SELECT, INSERT, UPDATE, CREATE, REFERENCES ON maandelijksfactuur.* TO 'maandelijksfactuur'@'127.0.0.1';
-```
+Install MySQL separately, then run `app\setup_mysql.sql` as a MySQL
+administrator (for example, in MySQL Workbench). Before running it, replace
+`replace-this-password` in the script with a strong password. It creates the
+database and app user, and grants the permissions needed by the app.
 
 Edit `app\config.json` to configure the database connection (host, port,
 database name, and username), seller details printed on invoices, reminder
@@ -61,9 +56,15 @@ first invoice and all missed months up to today are generated when the app next
 checks. Editing a template changes future invoices; existing unsent invoices
 can be edited individually, while sent invoices are locked.
 
-Select an invoice to open its PDF, mark it as sent, or draft an email in your
-default mail app. Attach the PDF to the draft and send it yourself. Due invoices
+Configure each template's email subject and body (using `{customer}`,
+`{invoice_number}`, and `{period}` placeholders) and whether its generated
+invoice PDF should be attached. Select an invoice to open its PDF, mark it as
+sent, or open a prefilled draft in Classic Outlook. The draft includes the PDF
+when enabled; review it and send it yourself. Automatic attachment requires
+Classic Outlook; New Outlook does not support this integration. Due invoices
 are notified once per day; overdue unsent invoices are reminded again each day.
+Email settings are saved with each invoice, so template edits affect future
+invoices only. Existing databases are updated automatically when the app starts.
 
 ## Tests
 

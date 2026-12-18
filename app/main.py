@@ -14,7 +14,6 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from time import monotonic
 from typing import Any
-from urllib.parse import quote, urlencode
 
 import pystray
 from PIL import Image, ImageDraw
@@ -206,6 +205,77 @@ def create_scheduled_invoices(store: InvoiceStore, today: date) -> None:
                 pdf_path.unlink(missing_ok=True)
 
 
+DEFAULT_EMAIL_SUBJECT = "Factuur {invoice_number}"
+DEFAULT_EMAIL_BODY = (
+    "Hello {customer},\n\n"
+    "Please find invoice {invoice_number} attached.\n\n"
+    "Kind regards"
+)
+
+
+def _render_email_template(template: str, invoice: dict[str, Any]) -> str:
+    for key in ("customer", "invoice_number", "period"):
+        template = template.replace("{" + key + "}", str(invoice[key]))
+    return template
+
+
+def _open_classic_outlook_draft(invoice: dict[str, Any]) -> None:
+    subject_template = invoice.get("email_subject") or DEFAULT_EMAIL_SUBJECT
+    body_template = invoice.get("email_body") or DEFAULT_EMAIL_BODY
+    subject = _render_email_template(subject_template, invoice)
+    if "\r" in subject or "\n" in subject:
+        raise ValueError("Email subject cannot contain line breaks.")
+
+    pdf_path: Path | None = None
+    if invoice.get("attach_invoice_pdf", True):
+        pdf_path = Path(invoice["pdf_path"]) if invoice.get("pdf_path") else None
+        if pdf_path is None or not pdf_path.is_file():
+            raise FileNotFoundError(
+                "The invoice PDF is missing. Generate the invoice PDF before "
+                "drafting an email."
+            )
+
+    try:
+        import pythoncom
+        import pywintypes
+        import win32com.client
+    except ImportError as error:
+        python_executable = Path(sys.executable)
+        if python_executable.name.lower() == "pythonw.exe":
+            python_executable = python_executable.with_name("python.exe")
+        requirements_path = Path(__file__).with_name("requirements.txt")
+        raise RuntimeError(
+            f"Missing Python module '{error.name}' for {sys.executable}.\n"
+            "Install the app dependencies for this interpreter with:\n"
+            f'"{python_executable}" -m pip install -r "{requirements_path}"'
+        ) from error
+
+    try:
+        pythoncom.CoInitialize()
+    except pywintypes.com_error as error:
+        raise RuntimeError(
+            "Could not initialize Classic Outlook. Make sure it is installed "
+            "and configured on this computer."
+        ) from error
+    try:
+        try:
+            outlook = win32com.client.Dispatch("Outlook.Application")
+            message = outlook.CreateItem(0)
+            message.To = invoice["email"]
+            message.Subject = subject
+            message.Body = _render_email_template(body_template, invoice)
+            if pdf_path is not None:
+                message.Attachments.Add(str(pdf_path))
+            message.Display()
+        except pywintypes.com_error as error:
+            raise RuntimeError(
+                "Could not open Classic Outlook. Make sure it is installed "
+                "and configured on this computer."
+            ) from error
+    finally:
+        pythoncom.CoUninitialize()
+
+
 class BackgroundInvoiceChecker:
     def __init__(self) -> None:
         self.store: InvoiceStore | None = None
@@ -339,7 +409,7 @@ class TemplateDialog(tk.Toplevel):
     ) -> None:
         super().__init__(parent)
         self.title("Edit monthly invoice template" if template else "New monthly invoice")
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
         self.result: dict[str, Any] | None = None
@@ -364,7 +434,13 @@ class TemplateDialog(tk.Toplevel):
             "vat_percent": tk.StringVar(
                 value=str(values.get("vat_percent", Decimal("21.00")))
             ),
+            "email_subject": tk.StringVar(
+                value=values.get("email_subject") or DEFAULT_EMAIL_SUBJECT
+            ),
         }
+        self.attach_invoice_pdf = tk.BooleanVar(
+            value=values.get("attach_invoice_pdf", True)
+        )
         self.active = tk.BooleanVar(value=values.get("active", True))
 
         form = ttk.Frame(self, padding=16)
@@ -378,6 +454,7 @@ class TemplateDialog(tk.Toplevel):
             ("Quantity", "quantity"),
             ("Unit price (EUR, excl. VAT)", "unit_price"),
             ("VAT percentage", "vat_percent"),
+            ("Email subject", "email_subject"),
         )
         for row, (label, key) in enumerate(fields):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=4)
@@ -393,21 +470,40 @@ class TemplateDialog(tk.Toplevel):
             row=len(fields), column=1, sticky="ew", padx=(12, 0), pady=4
         )
         self.address.insert("1.0", values.get("customer_address", ""))
+        ttk.Label(form, text="Email body").grid(
+            row=len(fields) + 1, column=0, sticky="nw", pady=4
+        )
+        self.email_body = tk.Text(form, width=38, height=5, wrap="word")
+        self.email_body.grid(
+            row=len(fields) + 1, column=1, sticky="ew", padx=(12, 0), pady=4
+        )
+        self.email_body.insert(
+            "1.0", values.get("email_body") or DEFAULT_EMAIL_BODY
+        )
+        ttk.Label(
+            form,
+            text="Placeholders: {customer}, {invoice_number}, {period}",
+        ).grid(row=len(fields) + 2, column=1, sticky="w", padx=(12, 0))
+        ttk.Checkbutton(
+            form,
+            text="Attach generated invoice PDF to email",
+            variable=self.attach_invoice_pdf,
+        ).grid(row=len(fields) + 3, column=1, sticky="w", pady=5)
         if template:
             ttk.Checkbutton(
                 form, text="Active (create invoices each month)", variable=self.active
-            ).grid(row=len(fields) + 1, column=1, sticky="w", pady=5)
+            ).grid(row=len(fields) + 4, column=1, sticky="w", pady=5)
 
         buttons = ttk.Frame(form)
         buttons.grid(
-            row=len(fields) + 2, column=0, columnspan=2, sticky="e", pady=(12, 0)
+            row=len(fields) + 5, column=0, columnspan=2, sticky="e", pady=(12, 0)
         )
         ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
         ttk.Button(buttons, text="Save", command=self._save).pack(
             side="right", padx=(0, 8)
         )
         self.bind("<Escape>", lambda _event: self.destroy())
-        self.bind("<Return>", lambda _event: self._save())
+        self.bind("<Control-Return>", lambda _event: self._save())
         self.update_idletasks()
         self.geometry(f"+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 60}")
 
@@ -416,10 +512,26 @@ class TemplateDialog(tk.Toplevel):
         email = self.variables["email"].get().strip()
         description = self.variables["description"].get().strip()
         customer_address = self.address.get("1.0", "end").strip()
+        email_subject = self.variables["email_subject"].get().strip()
+        email_body = self.email_body.get("1.0", "end").strip()
         if not customer or not email or not customer_address or not description:
             messagebox.showwarning(
                 "Missing information",
                 "Customer, email, billing address, and line description are required.",
+                parent=self,
+            )
+            return
+        if len(email_subject) > 255 or len(email_body) > 2000:
+            messagebox.showwarning(
+                "Email settings are too long",
+                "Email subject must be at most 255 characters and body at most 2000 characters.",
+                parent=self,
+            )
+            return
+        if "\r" in email_subject or "\n" in email_subject:
+            messagebox.showwarning(
+                "Invalid email subject",
+                "Email subject cannot contain line breaks.",
                 parent=self,
             )
             return
@@ -473,6 +585,9 @@ class TemplateDialog(tk.Toplevel):
             "quantity": quantity,
             "unit_price": unit_price,
             "vat_percent": vat_percent,
+            "email_subject": email_subject,
+            "email_body": email_body,
+            "attach_invoice_pdf": self.attach_invoice_pdf.get(),
             "active": self.active.get(),
         }
         self.destroy()
@@ -996,24 +1111,21 @@ class InvoiceReminderApp:
                 parent=self.root,
             )
             return
-        subject = f"Factuur {invoice['invoice_number']}"
-        body = (
-            f"Hello {invoice['customer']},\r\n\r\n"
-            f"Please find invoice {invoice['invoice_number']} attached.\r\n\r\n"
-            "Kind regards"
-        )
-        recipient = quote(invoice["email"], safe="@.+-_")
-        mailto = f"mailto:{recipient}?{urlencode({'subject': subject, 'body': body})}"
         try:
-            os.startfile(mailto)
-        except OSError as error:
+            _open_classic_outlook_draft(invoice)
+        except (OSError, RuntimeError, ValueError) as error:
             messagebox.showerror(
                 "Could not open email", str(error), parent=self.root
             )
             return
         messagebox.showinfo(
-            "Email draft opened",
-            "Attach the invoice PDF in your email app before sending.",
+            "Classic Outlook draft opened",
+            (
+                "The invoice PDF is attached to the draft."
+                if invoice.get("attach_invoice_pdf", True)
+                else "The email draft is ready; this template does not attach the invoice PDF."
+            )
+            + " Review it and send it yourself.",
             parent=self.root,
         )
 
